@@ -9,14 +9,14 @@
  *      index.html still decides where it lives.
  *   2. A few chrome / gold / red objects around it (play button, film
  *      reel, lens ring, gloss ball).
- *   3. One object per section header further down the page. The camera
- *      travels down the page as you scroll, so objects at different depths
- *      move at different speeds: real parallax, not a CSS trick.
- *   4. A handful of drifting dust particles for depth.
+ *   3. One object per section header further down the page (desktop only).
+ *   4. Drifting dust particles for depth.
  *
- * World units are CSS pixels at z = 0, which is why DOM elements and 3D
- * objects line up. If WebGL, the CDN or the texture is unavailable, this
- * file quietly gives up and the flat <img id="memoji"> stays visible.
+ * Mobile optimizations:
+ *   - Fewer backing layers (5 vs 14) to reduce GPU overdraw
+ *   - Skips heavy PMREM RoomEnvironment on mobile/low-power
+ *   - Caps DPR to 1.25 on mobile and uses lighter geometry segments
+ *   - Pauses WebGL loop automatically once scrolled past #hero on <1024px
  * ------------------------------------------------------------------ */
 (() => {
   'use strict';
@@ -25,11 +25,13 @@
   const canvas = document.getElementById('scene3d');
   const wrap = document.getElementById('memoji-wrap');
   const heroImg = document.getElementById('memoji');
+  const heroSection = document.getElementById('hero');
   if (!canvas || !wrap || !heroImg) return;
 
   const reducedQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
   const finePointer = window.matchMedia('(pointer: fine)').matches;
   const lowPower = (navigator.hardwareConcurrency || 8) <= 2 || (navigator.deviceMemory || 8) <= 2;
+  const isCompactViewport = window.innerWidth < 768 || !finePointer;
 
   // Respect data-saver mode and browsers with no WebGL at all.
   if (navigator.connection && navigator.connection.saveData) return;
@@ -71,13 +73,12 @@
   }
 
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-  // Frame-rate independent easing toward a target.
   const damp = (current, target, lambda, dt) => current + (target - current) * (1 - Math.exp(-lambda * dt));
 
   function loadImage(src) {
     return new Promise((resolve, reject) => {
       const img = new Image();
-      img.crossOrigin = 'anonymous'; // WebGL refuses images it isn't allowed to read
+      img.crossOrigin = 'anonymous';
       img.decoding = 'async';
       img.onload = () => resolve(img);
       img.onerror = () => reject(new Error('Could not load ' + src.slice(0, 40)));
@@ -95,10 +96,8 @@
     });
   }
 
-  // Normal case: use memoji.webp directly. If the browser blocks it (opening the
-  // file straight from disk does this), fall back to the embedded copy.
   async function loadPortraitImage() {
-    const src = heroImg.currentSrc || heroImg.src || 'memoji.webp';
+    const src = heroImg.currentSrc || heroImg.src || 'memoji.png';
     try {
       return await loadImage(src);
     } catch {
@@ -112,19 +111,23 @@
    * Scene
    * ------------------------------------------------------------------ */
   async function init() {
+    const useEnv = !isCompactViewport && !lowPower;
     const [THREE, envMod, utilsMod] = await Promise.all([
       import('three'),
-      import('three/addons/environments/RoomEnvironment.js').catch(() => null),
+      useEnv ? import('three/addons/environments/RoomEnvironment.js').catch(() => null) : Promise.resolve(null),
       import('three/addons/utils/BufferGeometryUtils.js').catch(() => null),
     ]);
-    const image = await loadPortraitImage();
-    const aspect = image.naturalWidth / image.naturalHeight;
+
+    const rawImage = await loadPortraitImage();
+    const repairedCanvas = window.__repairPortraitCanvas ? window.__repairPortraitCanvas(rawImage) : null;
+    const textureSource = repairedCanvas || rawImage;
+    const aspect = rawImage.naturalWidth / rawImage.naturalHeight;
 
     renderer = new THREE.WebGLRenderer({
       canvas,
       alpha: true,
-      antialias: true,
-      powerPreference: 'high-performance',
+      antialias: !isCompactViewport || (window.devicePixelRatio || 1) < 2,
+      powerPreference: isCompactViewport ? 'default' : 'high-performance',
     });
     renderer.setClearColor(0x000000, 0);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -135,7 +138,7 @@
     const FOV = 30;
     const camera = new THREE.PerspectiveCamera(FOV, 1, 50, 6000);
 
-    /* ---- image-based lighting: gives chrome and gold something to reflect ---- */
+    /* ---- image-based lighting on desktop; fast hemisphere + directional on mobile ---- */
     let envMap = null;
     if (envMod && envMod.RoomEnvironment) {
       const pmrem = new THREE.PMREMGenerator(renderer);
@@ -143,31 +146,34 @@
       pmrem.dispose();
     }
 
-    scene.add(new THREE.AmbientLight(0xffffff, 0.35));
-    const key = new THREE.DirectionalLight(0xffffff, 2.2);
+    scene.add(new THREE.AmbientLight(0xffffff, envMap ? 0.35 : 0.75));
+    if (!envMap) {
+      scene.add(new THREE.HemisphereLight(0xf3f4f6, 0x18181f, 0.85));
+    }
+    const key = new THREE.DirectionalLight(0xffffff, envMap ? 2.2 : 2.0);
     key.position.set(-400, 500, 700);
     scene.add(key);
     const rim = new THREE.DirectionalLight(0xff3b30, 3.2); // brand-red backlight
     rim.position.set(500, 150, -500);
     scene.add(rim);
 
-    const metal = envMap ? 1 : 0.55; // without reflections, pure metal would render black
+    const metal = envMap ? 1 : 0.5;
     const materials = {
       chrome: new THREE.MeshPhysicalMaterial({ color: 0xdfe0e6, metalness: metal, roughness: 0.16, envMap, envMapIntensity: 0.9 }),
       gold: new THREE.MeshPhysicalMaterial({ color: 0xc9a96e, metalness: metal, roughness: 0.28, envMap, envMapIntensity: 1 }),
-      red: new THREE.MeshPhysicalMaterial({ color: 0xff3b30, metalness: 0.1, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.08, envMap, envMapIntensity: 0.8 }),
+      red: new THREE.MeshPhysicalMaterial({ color: 0xff3b30, metalness: 0.1, roughness: 0.3, clearcoat: envMap ? 1 : 0.5, clearcoatRoughness: 0.08, envMap, envMapIntensity: 0.8 }),
       dark: new THREE.MeshStandardMaterial({ color: 0x14141a, metalness: 0.85, roughness: 0.38, flatShading: true, envMap, envMapIntensity: 0.9, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
     };
 
     /* ------------------------------------------------------------------ *
-     * Geometry (each one is roughly a unit sphere, scaled per use)
+     * Geometry (lighter segment counts on mobile/low-power)
      * ------------------------------------------------------------------ */
-    // Bevelled extrusions come out faceted; crease-aware normals smooth the bevel but keep hard edges.
     const smooth = (geo) => (utilsMod && utilsMod.toCreasedNormals ? utilsMod.toCreasedNormals(geo, Math.PI / 5) : geo);
+    const lightGeo = isCompactViewport || lowPower;
 
     function playGeometry() {
       const pts = [[1, 0], [-0.5, 0.866], [-0.5, -0.866]];
-      const t = 0.24; // corner rounding
+      const t = 0.24;
       const lerp = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
       const shape = new THREE.Shape();
       pts.forEach((cur, i) => {
@@ -181,7 +187,12 @@
       });
       shape.closePath();
       const geo = new THREE.ExtrudeGeometry(shape, {
-        depth: 0.42, bevelEnabled: true, bevelThickness: 0.1, bevelSize: 0.09, bevelSegments: 6, curveSegments: 18,
+        depth: 0.42,
+        bevelEnabled: true,
+        bevelThickness: 0.1,
+        bevelSize: 0.09,
+        bevelSegments: lightGeo ? 3 : 6,
+        curveSegments: lightGeo ? 10 : 18,
       });
       geo.center();
       return smooth(geo);
@@ -200,7 +211,12 @@
       hub.absarc(0, 0, 0.1, 0, Math.PI * 2, true);
       shape.holes.push(hub);
       const geo = new THREE.ExtrudeGeometry(shape, {
-        depth: 0.16, bevelEnabled: true, bevelThickness: 0.04, bevelSize: 0.035, bevelSegments: 4, curveSegments: 48,
+        depth: 0.16,
+        bevelEnabled: true,
+        bevelThickness: 0.04,
+        bevelSize: 0.035,
+        bevelSegments: lightGeo ? 2 : 4,
+        curveSegments: lightGeo ? 24 : 48,
       });
       geo.center();
       return smooth(geo);
@@ -209,9 +225,9 @@
     const geo = {
       play: playGeometry(),
       reel: reelGeometry(),
-      knot: new THREE.TorusKnotGeometry(0.5, 0.17, 220, 28, 2, 3),
-      ring: new THREE.TorusGeometry(1, 0.26, 32, 110),
-      ball: new THREE.SphereGeometry(1, 64, 48),
+      knot: new THREE.TorusKnotGeometry(0.5, 0.17, lightGeo ? 96 : 220, lightGeo ? 16 : 28, 2, 3),
+      ring: new THREE.TorusGeometry(1, 0.26, lightGeo ? 16 : 32, lightGeo ? 48 : 110),
+      ball: new THREE.SphereGeometry(1, lightGeo ? 28 : 64, lightGeo ? 20 : 48),
       crystal: new THREE.IcosahedronGeometry(1, 0),
     };
 
@@ -229,16 +245,15 @@
     }
 
     /* ------------------------------------------------------------------ *
-     * The portrait: a stack of dark, tinted copies behind the front image
-     * gives the cut-out real thickness when it turns.
+     * The portrait: solid repaired hair + stacked backing depth layers
      * ------------------------------------------------------------------ */
-    const texture = new THREE.Texture(image);
+    const texture = new THREE.Texture(textureSource);
     texture.colorSpace = THREE.SRGBColorSpace;
-    texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    texture.anisotropy = Math.min(lightGeo ? 2 : 8, renderer.capabilities.getMaxAnisotropy());
     texture.needsUpdate = true;
 
     const plane = new THREE.PlaneGeometry(1, 1);
-    const LAYERS = 14;
+    const LAYERS = lightGeo ? 5 : 14;
     const portrait = new THREE.Group();
     const layers = [];
     const edgeNear = new THREE.Color(0x7a1a12);
@@ -246,13 +261,13 @@
     for (let i = 0; i < LAYERS; i += 1) {
       let material;
       if (i === 0) {
-        material = new THREE.MeshBasicMaterial({ map: texture, transparent: true, alphaTest: 0.01, toneMapped: false });
+        material = new THREE.MeshBasicMaterial({ map: texture, transparent: true, alphaTest: 0.05, toneMapped: false });
       } else {
         material = new THREE.MeshBasicMaterial({
           map: texture,
           color: edgeNear.clone().lerp(edgeFar, i / (LAYERS - 1)),
           alphaTest: 0.5,
-          alphaToCoverage: true,
+          alphaToCoverage: !lightGeo,
           toneMapped: false,
         });
       }
@@ -265,7 +280,6 @@
     /* ------------------------------------------------------------------ *
      * Objects: hero ring around the portrait + one per section header
      * ------------------------------------------------------------------ */
-    // dx / dy are in portrait heights from its centre; size is a fraction of the portrait height.
     const HERO_SPECS = [
       { kind: 'play', mat: 'red', dx: -0.86, dy: 0.3, z: 90, size: 0.17, spin: [0.1, 0.42, 0.05], scrollSpin: 1.2, parallax: 26, rot: [0.2, 0.5, -0.25] },
       { kind: 'reel', mat: 'gold', dx: 0.88, dy: -0.04, z: -70, size: 0.25, spin: [0.14, 0.22, 0.32], scrollSpin: 0.8, parallax: 14, rot: [0.5, -0.5, 0.2] },
@@ -273,7 +287,6 @@
       { kind: 'ball', mat: 'red', dx: 0.56, dy: 0.6, z: 130, size: 0.065, spin: [0, 0, 0], scrollSpin: 0, parallax: 34, rot: [0, 0, 0] },
     ];
 
-    // Each page object hangs in the empty right-hand side of a section header.
     const PAGE_SPECS = [
       { section: '#services', head: ':scope > .reveal', maxW: 1152, kind: 'knot', mat: 'chrome', size: 92, z: -30, spin: [0.08, 0.2, 0.04], scrollSpin: 1, parallax: 16, rot: [0.6, 0.2, 0.3] },
       { section: '#toolkit', head: ':scope > .reveal', maxW: 1152, kind: 'crystal', mat: 'dark', size: 78, z: 50, spin: [0.12, 0.26, 0.06], scrollSpin: 1.2, parallax: 22, rot: [0.4, 0.3, 0.1] },
@@ -348,7 +361,7 @@
       size: 20, map: softDot(), transparent: true, opacity: 0.75, depthWrite: false, vertexColors: true, sizeAttenuation: true, toneMapped: false,
     }));
     dust.frustumCulled = false;
-    dust.renderOrder = 10; // after the portrait, so its depth already hides dust behind it
+    dust.renderOrder = 10;
     scene.add(dust);
 
     /* ------------------------------------------------------------------ *
@@ -359,10 +372,10 @@
       reduced: reducedQuery.matches,
       paused: reducedQuery.matches || (toggle && toggle.dataset.paused === 'true'),
     };
-    const hero = { H: 320, S: 1, screenX: 0, pageY: 0, base: { x: 0, y: 0 } };
+    const hero = { H: 320, S: 1, screenX: 0, pageY: 0, base: { x: 0, y: 0 }, bottomY: 900 };
     const mouse = { x: 0, y: 0, active: false };
-    const pointer = { x: 0, y: 0 }; // smoothed, -1..1 from the viewport centre
-    const tilt = { x: 0, y: 0 };    // smoothed, portrait-relative
+    const pointer = { x: 0, y: 0 };
+    const tilt = { x: 0, y: 0 };
     let vw = 1;
     let vh = 1;
     let camZ = 1000;
@@ -372,6 +385,11 @@
     function layout() {
       layoutQueued = false;
       const sy = window.scrollY;
+
+      if (heroSection) {
+        const hr = heroSection.getBoundingClientRect();
+        hero.bottomY = hr.bottom + sy;
+      }
 
       // Portrait
       const r = wrap.getBoundingClientRect();
@@ -384,23 +402,24 @@
       hero.base.x = hero.screenX - vw / 2;
       hero.base.y = -hero.pageY;
       const thickness = H * 0.05;
-      const step = thickness / (LAYERS - 1);
+      const step = LAYERS > 1 ? thickness / (LAYERS - 1) : 0;
       layers.forEach((mesh, i) => {
         mesh.scale.set(W, H, 1);
         mesh.position.z = -i * step;
       });
 
       // Hero objects: pull them in on narrow screens so nothing is clipped
-      const spread = Math.min(1, (vw / 2 - 8) / (1.15 * H));
+      const spread = Math.min(1, (vw / 2 - 12) / (1.08 * H));
+      const propScale = vw < 480 ? 0.85 : 1;
       heroItems.forEach((it) => {
         const s = it.spec;
         it.base.x = hero.base.x + s.dx * H * spread;
         it.base.y = hero.base.y + s.dy * H;
         it.base.z = s.z * hero.S;
-        it.mesh.scale.setScalar(s.size * H);
+        it.mesh.scale.setScalar(s.size * H * propScale);
       });
 
-      // Section objects: only where there is room beside the header text
+      // Section objects: desktop only
       const showPage = vw >= 1024 && !state.reduced && !lowPower;
       pageItems.forEach((it) => {
         if (!it.sectionEl || !it.headEl) return;
@@ -417,9 +436,9 @@
         it.mesh.scale.setScalar(it.size);
       });
 
-      // Dust fills the whole page height
+      // Dust fills the whole page height (far fewer particles on mobile)
       const docH = Math.max(document.documentElement.scrollHeight, vh);
-      const count = vw < 768 || lowPower ? 90 : DUST_MAX;
+      const count = vw < 768 || lowPower ? 45 : DUST_MAX;
       for (let i = 0; i < DUST_MAX; i += 1) {
         const [a, b, c] = dustSeed[i];
         dustPositions[i * 3] = (a - 0.5) * vw * 1.3;
@@ -445,7 +464,8 @@
     function resize() {
       vw = canvas.clientWidth || window.innerWidth;
       vh = canvas.clientHeight || window.innerHeight;
-      const dpr = Math.min(window.devicePixelRatio || 1, lowPower ? 1 : finePointer ? 2 : 1.5);
+      const maxDpr = vw < 768 || !finePointer || lowPower ? 1.25 : 2;
+      const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
       if (vw !== sizedW || vh !== sizedH || dpr !== sizedDpr) {
         sizedW = vw;
         sizedH = vh;
@@ -454,7 +474,6 @@
         renderer.setSize(vw, vh, false);
       }
       camera.aspect = vw / vh;
-      // Distance at which 1 world unit == 1 CSS pixel on the z = 0 plane
       camZ = (vh / 2) / Math.tan((FOV * Math.PI) / 360);
       camera.position.z = camZ;
       camera.updateProjectionMatrix();
@@ -467,20 +486,32 @@
     let last = performance.now();
     let time = 0;
     let lastSy = window.scrollY;
-    let lastInput = 0;   // last scroll or mouse movement
+    let lastInput = 0;
     let lastDraw = 0;
     let shown = false;
+    let clearedBelowHero = false;
 
     function frame(now) {
       raf = requestAnimationFrame(frame);
       const dt = clamp((now - last) / 1000, 0, 0.1);
-
       const sy = window.scrollY;
+
+      // On mobile/tablet (<1024px) where section 3D objects are hidden, suspend WebGL
+      // once scrolled past the hero so scrolling the rest of the page costs 0% GPU.
+      if (vw < 1024 && sy > hero.bottomY + 120) {
+        if (!clearedBelowHero) {
+          renderer.clear();
+          clearedBelowHero = true;
+        }
+        lastSy = sy;
+        last = now;
+        return;
+      }
+      clearedBelowHero = false;
+
       const animating = !state.paused;
       if (!animating && !dirty && sy === lastSy) return;
 
-      // While nothing is being scrolled or pointed, only the slow idle motion is running:
-      // 30 fps looks identical and halves the GPU load.
       if (sy !== lastSy) lastInput = now;
       if (!dirty && now - lastInput > 600 && now - lastDraw < 32) return;
       lastDraw = now;
@@ -489,14 +520,12 @@
       if (animating) time += dt;
       const dScroll = animating ? clamp(sy - lastSy, -80, 80) : 0;
 
-      // Pointer (mouse only; touch has no hover)
       const useMouse = animating && !state.reduced && mouse.active;
       pointer.x = damp(pointer.x, useMouse ? (mouse.x / vw) * 2 - 1 : 0, 4, dt);
       pointer.y = damp(pointer.y, useMouse ? (mouse.y / vh) * 2 - 1 : 0, 4, dt);
 
       camera.position.y = -(sy + vh / 2);
 
-      // Portrait: turns toward the cursor, with a slow idle sway
       let tx = 0;
       let ty = 0;
       if (useMouse) {
@@ -515,7 +544,6 @@
       portrait.rotation.x = tilt.y * 0.2 + sway * Math.sin(time * 0.42 + 1.2) * 0.035;
       portrait.position.set(hero.base.x, hero.base.y + sway * Math.sin(time * 0.8) * 5 * hero.S, 0);
 
-      // Objects
       for (let i = 0; i < items.length; i += 1) {
         const it = items[i];
         const m = it.mesh;

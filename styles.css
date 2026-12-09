@@ -34,6 +34,16 @@ body {
   background-attachment: fixed, fixed, fixed;
 }
 
+/* Mobile & touch devices: skip fixed background-attachment and SVG noise filter to avoid scroll repaints */
+@media (max-width: 767px), (pointer: coarse) {
+  body {
+    background-image:
+      radial-gradient(ellipse 90% 50% at 50% -5%, rgba(255, 59, 48, 0.07), transparent 60%),
+      radial-gradient(ellipse 80% 45% at 50% 100%, rgba(0, 0, 0, 0.45), transparent 70%);
+    background-attachment: scroll, scroll;
+  }
+}
+
 :focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 3px;
@@ -44,6 +54,14 @@ body {
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--line);
+}
+
+@media (max-width: 767px) {
+  .glass-nav {
+    background: rgba(18, 18, 22, 0.88);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
 }
 
 /* Browsers without backdrop-filter get a more opaque bar so text stays readable */
@@ -161,17 +179,76 @@ body {
   }
 }
 
-/* ---------- Back to top button ---------- */
-.back-to-top {
+/* ---------- Starting loading screen ---------- */
+.page-loader {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background-color: var(--bg);
+  background-image: radial-gradient(ellipse 75% 50% at 50% 45%, rgba(255, 59, 48, 0.10), transparent 70%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 480ms cubic-bezier(0.22, 1, 0.36, 1), transform 520ms cubic-bezier(0.22, 1, 0.36, 1), visibility 520ms ease;
+}
+.page-loader[data-done="true"] {
   opacity: 0;
-  transform: translateY(8px) scale(0.9);
+  transform: translateY(-16px);
+  visibility: hidden;
+  pointer-events: none;
+}
+.loader-track {
+  width: min(240px, 68vw);
+  height: 3px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.loader-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--brand), var(--gold));
+  transition: width 160ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .page-loader {
+    transition: opacity 200ms ease, visibility 200ms ease;
+  }
+  .page-loader[data-done="true"] {
+    transform: none;
+  }
+}
+
+/* ---------- Back to top & quick-contact floating dock ---------- */
+.back-to-top,
+.quick-dock {
+  opacity: 0;
+  transform: translateY(10px) scale(0.95);
   pointer-events: none;
   transition: opacity 250ms ease, transform 250ms ease;
 }
-.back-to-top[data-visible="true"] {
+.back-to-top[data-visible="true"],
+.quick-dock[data-visible="true"] {
   opacity: 1;
   transform: translateY(0) scale(1);
   pointer-events: auto;
+}
+
+/* ---------- Full-view photo lightbox ---------- */
+.photo-lightbox {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 220ms ease, visibility 220ms ease;
+}
+.photo-lightbox[data-open="true"] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+.interactive-track.is-dragging button {
+  pointer-events: none;
 }
 
 /* ---------- Animated stat counters: reserve space so layout doesn't shift ---------- */
@@ -215,6 +292,16 @@ body {
 .reveal.is-visible {
   opacity: 1;
   transform: perspective(1200px) translate3d(0, 0, 0) rotateX(var(--trx, 0deg)) rotateY(var(--try, 0deg));
+  will-change: auto;
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .reveal {
+    transform: translate3d(0, 18px, 0);
+    transition: opacity 500ms ease, transform 600ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .reveal.is-visible {
+    transform: translate3d(0, 0, 0);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .reveal,
@@ -222,6 +309,7 @@ body {
     opacity: 1;
     transform: none;
     transition: none;
+    will-change: auto;
   }
 }
 
@@ -243,11 +331,13 @@ body {
 .faq-item summary::marker {
   content: '';
 }
-.faq-item[open] summary i[data-lucide="chevron-down"] {
+.faq-item[open] summary i[data-lucide="chevron-down"],
+.faq-item[open] summary svg[data-lucide="chevron-down"] {
   transform: rotate(180deg);
   color: var(--gold);
 }
-.faq-item summary i[data-lucide="chevron-down"] {
+.faq-item summary i[data-lucide="chevron-down"],
+.faq-item summary svg[data-lucide="chevron-down"] {
   transition: transform 250ms ease, color 250ms ease;
 }
 
@@ -320,6 +410,19 @@ html.webgl-ready #memoji-wrap {
     calc(var(--dx) * var(--step) * 9) calc(var(--dy) * var(--step) * 9) 0 var(--ex),
     calc(var(--dx) * var(--step) * 10) calc(var(--dy) * var(--step) * 10) 0 var(--ex),
     calc(var(--dx) * var(--step) * 12) calc(var(--dy) * var(--step) * 15) 0.07em rgba(0, 0, 0, 0.55);
+}
+
+/* Lighter text-shadow stack on mobile for faster rasterization */
+@media (max-width: 767px) {
+  .title-3d,
+  .title-3d .text-brand-red {
+    text-shadow:
+      calc(var(--dx) * var(--step) * 2) calc(var(--dy) * var(--step) * 2) 0 var(--ex),
+      calc(var(--dx) * var(--step) * 4) calc(var(--dy) * var(--step) * 4) 0 var(--ex),
+      calc(var(--dx) * var(--step) * 6) calc(var(--dy) * var(--step) * 6) 0 var(--ex),
+      calc(var(--dx) * var(--step) * 8) calc(var(--dy) * var(--step) * 8) 0 var(--ex),
+      calc(var(--dx) * var(--step) * 10) calc(var(--dy) * var(--step) * 12) 0.05em rgba(0, 0, 0, 0.5);
+  }
 }
 
 /* ---------- Tilt cards: perspective tilt, a soft glare that tracks the pointer, layers that lift off the surface ---------- */
