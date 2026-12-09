@@ -1,6 +1,75 @@
 (() => {
   'use strict';
 
+  /* ------------------------------------------------------------------ *
+   * Starting loading page: smooth progress up to 100%, never traps user
+   * ------------------------------------------------------------------ */
+  const pageLoader = document.getElementById('page-loader');
+  const loaderFill = document.getElementById('loader-fill');
+  const loaderPct = document.getElementById('loader-percent');
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  if (pageLoader) {
+    const startTime = performance.now();
+    const minDuration = reduceMotion.matches ? 180 : 750;
+    const maxWait = 1600;
+    let progress = 12;
+    let settled = false;
+    let closed = false;
+    let rafId = 0;
+
+    document.documentElement.style.overflow = 'hidden';
+
+    const setLoaderProgress = (val) => {
+      const pct = Math.min(100, Math.max(0, Math.round(val)));
+      if (loaderFill) loaderFill.style.width = `${pct}%`;
+      if (loaderPct) loaderPct.textContent = `${pct}%`;
+    };
+
+    const closeLoader = () => {
+      if (closed) return;
+      closed = true;
+      cancelAnimationFrame(rafId);
+      setLoaderProgress(100);
+      setTimeout(() => {
+        pageLoader.dataset.done = 'true';
+        pageLoader.setAttribute('aria-hidden', 'true');
+        document.documentElement.style.overflow = '';
+        setTimeout(() => { pageLoader.style.display = 'none'; }, 550);
+      }, reduceMotion.matches ? 40 : 180);
+    };
+
+    const tick = (now) => {
+      const elapsed = now - startTime;
+      const target = settled ? 100 : Math.min(88, 12 + (elapsed / 900) * 76);
+      progress += (target - progress) * (settled ? 0.25 : 0.08);
+      setLoaderProgress(progress);
+
+      if ((settled && elapsed >= minDuration && progress >= 97) || elapsed >= maxWait) {
+        closeLoader();
+        return;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+
+    const heroImgEl = document.getElementById('memoji');
+    const imgReady = !heroImgEl || heroImgEl.complete
+      ? Promise.resolve()
+      : new Promise((res) => {
+          heroImgEl.addEventListener('load', res, { once: true });
+          heroImgEl.addEventListener('error', res, { once: true });
+        });
+    const fontsReady = document.fonts?.ready || Promise.resolve();
+    const winLoaded = document.readyState === 'complete'
+      ? Promise.resolve()
+      : new Promise((res) => window.addEventListener('load', res, { once: true }));
+
+    Promise.all([imgReady, fontsReady, winLoaded]).then(() => {
+      settled = true;
+    });
+  }
+
   // Icons. Guarded so a CDN failure doesn't take the carousels down with it.
   window.lucide?.createIcons();
 
@@ -12,9 +81,178 @@
   const RESUME_DELAY = 1500;   // ms of quiet after touch/scroll before autoplay resumes
 
   /* ------------------------------------------------------------------ *
+   * Shared portrait hole-repair helper (seals transparent hair cutouts
+   * in memoji.webp so background letters don't bleed through)
+   * ------------------------------------------------------------------ */
+  function dilateH(src, w, h, r) {
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y += 1) {
+      const row = y * w;
+      let run = 0;
+      for (let x = 0; x < Math.min(r, w); x += 1) run += src[row + x];
+      for (let x = 0; x < w; x += 1) {
+        if (x + r < w) run += src[row + x + r];
+        if (x - r - 1 >= 0) run -= src[row + x - r - 1];
+        out[row + x] = run > 0 ? 1 : 0;
+      }
+    }
+    return out;
+  }
+
+  function dilateV(src, w, h, r) {
+    const out = new Uint8Array(w * h);
+    for (let x = 0; x < w; x += 1) {
+      let run = 0;
+      for (let y = 0; y < Math.min(r, h); y += 1) run += src[y * w + x];
+      for (let y = 0; y < h; y += 1) {
+        if (y + r < h) run += src[(y + r) * w + x];
+        if (y - r - 1 >= 0) run -= src[(y - r - 1) * w + x];
+        out[y * w + x] = run > 0 ? 1 : 0;
+      }
+    }
+    return out;
+  }
+
+  function erodeH(src, w, h, r) {
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y += 1) {
+      const row = y * w;
+      let count = 0;
+      let sum = 0;
+      for (let x = 0; x < Math.min(r, w); x += 1) {
+        sum += src[row + x];
+        count += 1;
+      }
+      for (let x = 0; x < w; x += 1) {
+        if (x + r < w) { sum += src[row + x + r]; count += 1; }
+        if (x - r - 1 >= 0) { sum -= src[row + x - r - 1]; count -= 1; }
+        out[row + x] = sum === count ? 1 : 0;
+      }
+    }
+    return out;
+  }
+
+  function erodeV(src, w, h, r) {
+    const out = new Uint8Array(w * h);
+    for (let x = 0; x < w; x += 1) {
+      let count = 0;
+      let sum = 0;
+      for (let y = 0; y < Math.min(r, h); y += 1) {
+        sum += src[y * w + x];
+        count += 1;
+      }
+      for (let y = 0; y < h; y += 1) {
+        if (y + r < h) { sum += src[(y + r) * w + x]; count += 1; }
+        if (y - r - 1 >= 0) { sum -= src[(y - r - 1) * w + x]; count -= 1; }
+        out[y * w + x] = sum === count ? 1 : 0;
+      }
+    }
+    return out;
+  }
+
+  window.__repairPortraitCanvas = (image) => {
+    const w = image.naturalWidth || image.width;
+    const h = image.naturalHeight || image.height;
+    if (!w || !h) return null;
+
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.drawImage(image, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const data = imgData.data;
+    const total = w * h;
+
+    // 1) Binary silhouette mask from alpha
+    const mask = new Uint8Array(total);
+    for (let i = 0; i < total; i += 1) {
+      mask[i] = data[i * 4 + 3] >= 80 ? 1 : 0;
+    }
+
+    // 2) Topological interior hole fill (BFS from image perimeter)
+    const outside = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    let head = 0;
+    let tail = 0;
+    const pushIfOutside = (idx) => {
+      if (!mask[idx] && !outside[idx]) {
+        outside[idx] = 1;
+        queue[tail++] = idx;
+      }
+    };
+    for (let x = 0; x < w; x += 1) {
+      pushIfOutside(x);
+      pushIfOutside((h - 1) * w + x);
+    }
+    for (let y = 0; y < h; y += 1) {
+      pushIfOutside(y * w);
+      pushIfOutside(y * w + w - 1);
+    }
+    while (head < tail) {
+      const idx = queue[head++];
+      const x = idx % w;
+      const y = (idx - x) / w;
+      if (x > 0) pushIfOutside(idx - 1);
+      if (x + 1 < w) pushIfOutside(idx + 1);
+      if (y > 0) pushIfOutside(idx - w);
+      if (y + 1 < h) pushIfOutside(idx + w);
+    }
+
+    // 3) Morphological closing in the hair zone (top 50%) to seal edge-touching cutouts
+    const hairLimitY = Math.floor(h * 0.50);
+    const closed = erodeV(erodeH(dilateV(dilateH(mask, w, h, 8), w, h, 8), w, h, 8), w, h, 8);
+
+    // 4) Backfill sealed holes with natural dark hair tone (#141114) underneath original pixel
+    const fillR = 20;
+    const fillG = 17;
+    const fillB = 20;
+    for (let y = 0; y < h; y += 1) {
+      const row = y * w;
+      for (let x = 0; x < w; x += 1) {
+        const idx = row + x;
+        const p = idx * 4;
+        const origA = data[p + 3];
+        const isInteriorHole = !outside[idx];
+        const isHairGap = y < hairLimitY && closed[idx];
+        if ((isInteriorHole || isHairGap) && origA < 250) {
+          const a = origA / 255;
+          data[p] = Math.round(data[p] * a + fillR * (1 - a));
+          data[p + 1] = Math.round(data[p + 1] * a + fillG * (1 - a));
+          data[p + 2] = Math.round(data[p + 2] * a + fillB * (1 - a));
+          data[p + 3] = 255;
+        }
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return c;
+  };
+
+  // Also apply repaired portrait to the flat DOM <img> (useful as fallback when WebGL is off/reduced)
+  const heroImg = document.getElementById('memoji');
+  if (heroImg && !heroImg.dataset.repaired) {
+    const applyFallbackRepair = () => {
+      if (heroImg.dataset.repaired) return;
+      try {
+        const repaired = window.__repairPortraitCanvas(heroImg);
+        if (repaired) {
+          heroImg.dataset.repaired = 'true';
+          heroImg.src = repaired.toDataURL('image/webp', 0.92);
+        }
+      } catch {
+        // Cross-origin file:// fallback handled by scene3d.js via memoji-data.js
+      }
+    };
+    if (heroImg.complete && heroImg.naturalWidth) applyFallbackRepair();
+    else heroImg.addEventListener('load', applyFallbackRepair, { once: true });
+  }
+
+  /* ------------------------------------------------------------------ *
    * Shared motion state (reduced-motion preference + manual toggle)
    * ------------------------------------------------------------------ */
-  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   const motion = { paused: reduceMotion.matches };
   const motionListeners = new Set();
   const toggle = document.getElementById('motion-toggle');
@@ -106,7 +344,10 @@
         // Clones are visual only: hide from assistive tech and keyboard.
         clone.setAttribute('aria-hidden', 'true');
         clone.querySelectorAll('a, button, [tabindex]').forEach((el) => el.setAttribute('tabindex', '-1'));
-        clone.querySelectorAll('video').forEach(watchVideo);
+        clone.querySelectorAll('video').forEach((v) => {
+          v.preload = 'none'; // avoid pre-buffering duplicate video streams on mobile
+          watchVideo(v);
+        });
         content.appendChild(clone);
       }
       sets += 1;
@@ -269,37 +510,44 @@
   document.querySelectorAll('.interactive-track').forEach(initTrack);
 
   /* ------------------------------------------------------------------ *
-   * Scroll progress bar
+   * Scroll progress bar, back-to-top, and quick-contact floating dock
    * ------------------------------------------------------------------ */
   const progressBar = document.getElementById('scroll-progress');
-  if (progressBar) {
-    let progressTicking = false;
-    const updateProgress = () => {
+  const backToTop = document.getElementById('back-to-top');
+  const quickDock = document.getElementById('quick-contact-dock');
+  const contactFooter = document.getElementById('contact');
+
+  let scrollTicking = false;
+  const syncScrollUI = () => {
+    scrollTicking = false;
+    const sy = window.scrollY;
+
+    if (progressBar) {
       const doc = document.documentElement;
       const max = doc.scrollHeight - doc.clientHeight;
-      const pct = max > 0 ? Math.min(1, Math.max(0, doc.scrollTop / max)) : 0;
+      const pct = max > 0 ? Math.min(1, Math.max(0, sy / max)) : 0;
       progressBar.style.transform = `scaleX(${pct})`;
-      progressTicking = false;
-    };
-    window.addEventListener('scroll', () => {
-      if (progressTicking) return;
-      progressTicking = true;
-      requestAnimationFrame(updateProgress);
-    }, { passive: true });
-    updateProgress();
-  }
+    }
 
-  /* ------------------------------------------------------------------ *
-   * Back-to-top button
-   * ------------------------------------------------------------------ */
-  const backToTop = document.getElementById('back-to-top');
+    const pastHero = sy > window.innerHeight * 0.65;
+    if (backToTop) {
+      backToTop.dataset.visible = String(sy > window.innerHeight * 0.8);
+    }
+    if (quickDock) {
+      const footerTop = contactFooter ? contactFooter.getBoundingClientRect().top : Infinity;
+      const nearFooter = footerTop < window.innerHeight - 60;
+      quickDock.dataset.visible = String(pastHero && !nearFooter);
+    }
+  };
+
+  window.addEventListener('scroll', () => {
+    if (scrollTicking) return;
+    scrollTicking = true;
+    requestAnimationFrame(syncScrollUI);
+  }, { passive: true });
+  syncScrollUI();
+
   if (backToTop) {
-    const showPast = () => window.innerHeight * 0.8;
-    const syncBackToTop = () => {
-      backToTop.dataset.visible = String(window.scrollY > showPast());
-    };
-    window.addEventListener('scroll', syncBackToTop, { passive: true });
-    syncBackToTop();
     backToTop.addEventListener('click', () => {
       window.scrollTo({ top: 0, behavior: reduceMotion.matches ? 'auto' : 'smooth' });
     });
@@ -383,7 +631,7 @@
           entry.target.classList.add('is-visible');
           revealObserver.unobserve(entry.target);
         });
-      }, { threshold: 0.15, rootMargin: '0px 0px -8% 0px' });
+      }, { threshold: 0.12, rootMargin: '0px 0px -5% 0px' });
       revealEls.forEach((el) => revealObserver.observe(el));
     }
   }
@@ -535,6 +783,166 @@
       kick();
     });
   }
+
+  /* ------------------------------------------------------------------ *
+   * Shared full-view media lightbox (Row 1 videos & Row 2 photos)
+   * ------------------------------------------------------------------ */
+  function initMediaLightbox({
+    trackId,
+    cardSelector,
+    indexAttr,
+    lightboxId,
+    mediaId,
+    titleId,
+    subtitleId,
+    counterId,
+    closeId,
+    prevId,
+    nextId,
+    isVideo,
+  }) {
+    const track = document.getElementById(trackId);
+    const lightbox = document.getElementById(lightboxId);
+    if (!track || !lightbox) return;
+
+    const mediaEl = document.getElementById(mediaId);
+    const titleEl = document.getElementById(titleId);
+    const subtitleEl = document.getElementById(subtitleId);
+    const counterEl = document.getElementById(counterId);
+    const closeBtn = document.getElementById(closeId);
+    const prevBtn = document.getElementById(prevId);
+    const nextBtn = document.getElementById(nextId);
+
+    const items = Array.from(track.querySelectorAll(`${cardSelector}[${indexAttr}]:not([aria-hidden="true"])`))
+      .sort((a, b) => Number(a.getAttribute(indexAttr)) - Number(b.getAttribute(indexAttr)))
+      .map((card) => {
+        const title = card.querySelector('h4')?.textContent?.trim() || '';
+        const subtitle = card.querySelector('p')?.textContent?.trim() || '';
+        if (isVideo) {
+          const v = card.querySelector('video');
+          const s = v?.querySelector('source');
+          return {
+            src: s?.getAttribute('src') || v?.getAttribute('src') || '',
+            poster: v?.getAttribute('poster') || '',
+            alt: title,
+            title,
+            subtitle,
+          };
+        }
+        const img = card.querySelector('img');
+        return {
+          src: img?.getAttribute('src') || '',
+          poster: '',
+          alt: img?.getAttribute('alt') || title,
+          title,
+          subtitle,
+        };
+      });
+
+    let activeIndex = 0;
+    let lastFocusedEl = null;
+
+    function renderSlide(idx) {
+      if (!items.length) return;
+      activeIndex = ((idx % items.length) + items.length) % items.length;
+      const item = items[activeIndex];
+      if (mediaEl) {
+        if (isVideo) {
+          mediaEl.pause();
+          if (item.poster) mediaEl.poster = item.poster;
+          else mediaEl.removeAttribute('poster');
+          mediaEl.src = item.src;
+          mediaEl.muted = false;
+          mediaEl.play().catch(() => {});
+        } else {
+          mediaEl.src = item.src;
+          mediaEl.alt = item.alt;
+        }
+      }
+      if (titleEl) titleEl.textContent = item.title;
+      if (subtitleEl) subtitleEl.textContent = item.subtitle;
+      if (counterEl) counterEl.textContent = `${activeIndex + 1} / ${items.length}`;
+    }
+
+    function openLightbox(idx) {
+      lastFocusedEl = document.activeElement;
+      if (isVideo) videos.forEach((v) => v.pause());
+      renderSlide(idx);
+      lightbox.dataset.open = 'true';
+      lightbox.setAttribute('aria-hidden', 'false');
+      document.documentElement.style.overflow = 'hidden';
+      closeBtn?.focus();
+    }
+
+    function closeLightbox() {
+      if (lightbox.dataset.open !== 'true') return;
+      lightbox.dataset.open = 'false';
+      lightbox.setAttribute('aria-hidden', 'true');
+      document.documentElement.style.overflow = '';
+      if (isVideo && mediaEl) {
+        mediaEl.pause();
+        mediaEl.removeAttribute('src');
+        mediaEl.load();
+        videos.forEach(syncVideo);
+      }
+      if (lastFocusedEl && typeof lastFocusedEl.focus === 'function') {
+        lastFocusedEl.focus();
+      }
+    }
+
+    track.addEventListener('click', (e) => {
+      const card = e.target.closest(`${cardSelector}[${indexAttr}]`);
+      if (!card) return;
+      openLightbox(Number(card.getAttribute(indexAttr)) || 0);
+    });
+
+    closeBtn?.addEventListener('click', closeLightbox);
+    prevBtn?.addEventListener('click', () => renderSlide(activeIndex - 1));
+    nextBtn?.addEventListener('click', () => renderSlide(activeIndex + 1));
+
+    lightbox.addEventListener('click', (e) => {
+      if (e.target === lightbox || (!e.target.closest(`#${mediaId}`) && !e.target.closest('button'))) {
+        closeLightbox();
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (lightbox.dataset.open !== 'true') return;
+      if (e.key === 'Escape') closeLightbox();
+      else if (e.key === 'ArrowLeft') renderSlide(activeIndex - 1);
+      else if (e.key === 'ArrowRight') renderSlide(activeIndex + 1);
+    });
+  }
+
+  initMediaLightbox({
+    trackId: 'photo-track',
+    cardSelector: '.photo-card',
+    indexAttr: 'data-photo-index',
+    lightboxId: 'photo-lightbox',
+    mediaId: 'lightbox-img',
+    titleId: 'lightbox-title',
+    subtitleId: 'lightbox-subtitle',
+    counterId: 'lightbox-counter',
+    closeId: 'lightbox-close',
+    prevId: 'lightbox-prev',
+    nextId: 'lightbox-next',
+    isVideo: false,
+  });
+
+  initMediaLightbox({
+    trackId: 'video-track',
+    cardSelector: '.video-card',
+    indexAttr: 'data-video-index',
+    lightboxId: 'video-lightbox',
+    mediaId: 'video-lightbox-player',
+    titleId: 'video-lightbox-title',
+    subtitleId: 'video-lightbox-subtitle',
+    counterId: 'video-lightbox-counter',
+    closeId: 'video-lightbox-close',
+    prevId: 'video-lightbox-prev',
+    nextId: 'video-lightbox-next',
+    isVideo: true,
+  });
 
   /* ------------------------------------------------------------------ *
    * Copy email to clipboard, with brief inline confirmation
